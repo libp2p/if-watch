@@ -1,6 +1,11 @@
 use crate::{IfEvent, IpNet, Ipv4Net, Ipv6Net};
 use core_foundation::array::CFArray;
-use core_foundation::runloop::{kCFRunLoopCommonModes, CFRunLoop};
+use core_foundation::base::{kCFAllocatorDefault, Boolean, TCFType};
+use core_foundation::runloop::{
+    kCFRunLoopBeforeWaiting, kCFRunLoopCommonModes, kCFRunLoopEntry, CFRunLoop, CFRunLoopActivity,
+    CFRunLoopObserver, CFRunLoopObserverContext, CFRunLoopObserverCreate,
+    CFRunLoopObserverInvalidate, CFRunLoopObserverRef, CFRunLoopWakeUp,
+};
 use core_foundation::string::CFString;
 use fnv::FnvHashSet;
 use futures::channel::mpsc;
@@ -8,7 +13,10 @@ use futures::stream::{FusedStream, Stream};
 use if_addrs::IfAddr;
 use std::collections::VecDeque;
 use std::io::{Error, Result};
+use std::os::raw::c_void;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use system_configuration::dynamic_store::{
     SCDynamicStore, SCDynamicStoreBuilder, SCDynamicStoreCallBackContext,
@@ -34,21 +42,31 @@ pub mod smol {
     pub type IfWatcher = super::IfWatcher;
 }
 
+#[derive(Debug, Default)]
+struct StopState {
+    stopped: AtomicBool,
+    run_loop: Mutex<Option<CFRunLoop>>,
+}
+
 #[derive(Debug)]
 pub struct IfWatcher {
     addrs: FnvHashSet<IpNet>,
     queue: VecDeque<IfEvent>,
     rx: mpsc::Receiver<()>,
+    stop: Arc<StopState>,
 }
 
 impl IfWatcher {
     pub fn new() -> Result<Self> {
         let (tx, rx) = mpsc::channel(1);
-        std::thread::spawn(|| background_task(tx));
+        let stop = Arc::new(StopState::default());
+        let bg_stop = Arc::clone(&stop);
+        std::thread::spawn(move || background_task(tx, bg_stop));
         let mut watcher = Self {
             addrs: Default::default(),
             queue: Default::default(),
             rx,
+            stop,
         };
         watcher.resync()?;
         Ok(watcher)
@@ -107,6 +125,25 @@ impl Stream for IfWatcher {
     }
 }
 
+impl Drop for IfWatcher {
+    fn drop(&mut self) {
+        self.stop.stopped.store(true, Ordering::SeqCst);
+        let run_loop = self
+            .stop
+            .run_loop
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .take();
+        if let Some(run_loop) = run_loop {
+            run_loop.stop();
+            // SAFETY: `run_loop` holds a retained `CFRunLoopRef` valid for this call.
+            unsafe {
+                CFRunLoopWakeUp(run_loop.as_concrete_TypeRef());
+            }
+        }
+    }
+}
+
 impl FusedStream for IfWatcher {
     fn is_terminated(&self) -> bool {
         false
@@ -137,7 +174,21 @@ fn callback(_store: SCDynamicStore, _changed_keys: CFArray<CFString>, info: &mut
     }
 }
 
-fn background_task(tx: mpsc::Sender<()>) {
+extern "C" fn stop_observer(
+    _observer: CFRunLoopObserverRef,
+    _activity: CFRunLoopActivity,
+    info: *mut c_void,
+) {
+    // SAFETY: `info` points to `StopState` owned by the `Arc<StopState>` kept
+    // alive on `background_task`'s stack until after `CFRunLoop::run_current()`
+    // returns and the observer is removed and invalidated.
+    let state = unsafe { &*info.cast::<StopState>() };
+    if state.stopped.load(Ordering::SeqCst) {
+        CFRunLoop::get_current().stop();
+    }
+}
+
+fn background_task(tx: mpsc::Sender<()>, stop: Arc<StopState>) {
     let Some(store) = SCDynamicStoreBuilder::new("global-network-watcher")
         .callback_context(SCDynamicStoreCallBackContext {
             callout: callback,
@@ -158,5 +209,92 @@ fn background_task(tx: mpsc::Sender<()>) {
     };
     let run_loop = CFRunLoop::get_current();
     run_loop.add_source(&source, unsafe { kCFRunLoopCommonModes });
+
+    // Observe run loop entry and before-waiting so a `Drop` that races between
+    // publishing `run_loop` and entering `CFRunLoop::run_current()` still stops
+    // the loop immediately (`CFRunLoopRun` clears any prior stop flag on entry).
+    let mut observer_ctx = CFRunLoopObserverContext {
+        version: 0,
+        info: Arc::as_ptr(&stop).cast_mut().cast(),
+        retain: None,
+        release: None,
+        copyDescription: None,
+    };
+    let observer = unsafe {
+        let raw = CFRunLoopObserverCreate(
+            kCFAllocatorDefault,
+            kCFRunLoopEntry | kCFRunLoopBeforeWaiting,
+            true as Boolean,
+            0,
+            stop_observer,
+            &mut observer_ctx,
+        );
+        if raw.is_null() {
+            run_loop.remove_source(&source, kCFRunLoopCommonModes);
+            log::error!("Failed to create run loop observer");
+            return;
+        }
+        CFRunLoopObserver::wrap_under_create_rule(raw)
+    };
+    run_loop.add_observer(&observer, unsafe { kCFRunLoopCommonModes });
+
+    {
+        let mut slot = stop.run_loop.lock().unwrap_or_else(|err| err.into_inner());
+        if stop.stopped.load(Ordering::SeqCst) {
+            drop(slot);
+            run_loop.remove_observer(&observer, unsafe { kCFRunLoopCommonModes });
+            unsafe {
+                CFRunLoopObserverInvalidate(observer.as_concrete_TypeRef());
+            }
+            run_loop.remove_source(&source, unsafe { kCFRunLoopCommonModes });
+            return;
+        }
+        *slot = Some(run_loop.clone());
+    }
+
     CFRunLoop::run_current();
+
+    {
+        let mut slot = stop.run_loop.lock().unwrap_or_else(|err| err.into_inner());
+        *slot = None;
+    }
+    run_loop.remove_observer(&observer, unsafe { kCFRunLoopCommonModes });
+    unsafe {
+        CFRunLoopObserverInvalidate(observer.as_concrete_TypeRef());
+    }
+    run_loop.remove_source(&source, unsafe { kCFRunLoopCommonModes });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::IfWatcher;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    fn wait_for_exit(weak: &std::sync::Weak<super::StopState>) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while weak.strong_count() > 0 {
+            assert!(
+                Instant::now() < deadline,
+                "background_task thread did not exit after IfWatcher was dropped"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn drop_stops_background_thread_immediately_and_after_idle() {
+        for _ in 0..20 {
+            let watcher = IfWatcher::new().expect("create IfWatcher");
+            let weak = Arc::downgrade(&watcher.stop);
+            drop(watcher);
+            wait_for_exit(&weak);
+        }
+
+        let watcher = IfWatcher::new().expect("create IfWatcher");
+        let weak = Arc::downgrade(&watcher.stop);
+        std::thread::sleep(Duration::from_millis(50));
+        drop(watcher);
+        wait_for_exit(&weak);
+    }
 }
